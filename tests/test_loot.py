@@ -255,6 +255,120 @@ class LootTests(unittest.TestCase):
         self.assertEqual(h.commands[-1], "put dirty leather boots in 2 sack")
         self.assertNotIn("silver lockpick", h.commands[-1])
 
+    def emptying(self, destination="sack"):
+        return LootHarness(".", "special:pouch|armband", "special_dest:" + destination,
+                           "special_empty:true")
+
+    def confirm_empty_response(self, h):
+        h.process("You are holding a leather pouch in your right hand and nothing in your left hand.")
+
+    def test_special_empty_handles_mixed_object_types(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        self.assertEqual(h.commands[-1], "empty pouch into 1 sack")
+        h.process("You empty the contents of a leather pouch into a large sack.")
+        self.assertEqual(h.commands[-1], "inhand")
+        self.assertNotIn("drop pouch", h.commands)
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "drop pouch")
+        h.process("You drop a leather pouch.")
+        self.assertEqual(h.commands[-1], "get . from 1 corpse")
+        h.process("You take a cotton armband from the corpse of a bandit.")
+        self.assertEqual(h.commands[-1], "empty armband into 1 sack")
+        h.process("You can't empty a cotton armband.  You can only empty containers.")
+        self.assertEqual(h.commands[-1], "put armband in 1 sack")
+        h.process("You put a cotton armband in a large sack.")
+        self.assertEqual(h.commands[-1], "get . from 1 corpse")
+
+    def test_partial_empty_rotates_without_dropping_contents(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("You empty the contents of a leather pouch into a large sack.")
+        h.process("Not everything in a leather pouch was able to fit in a large sack.")
+        self.assertNotIn("drop pouch", h.commands)
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "empty pouch into 2 sack")
+        h.process("You empty the contents of a leather pouch into a large sack.")
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "drop pouch")
+        h.process("You drop a leather pouch.")
+        h.process("You take a cotton armband from the corpse of a bandit.")
+        self.assertEqual(h.commands[-1], "empty armband into 2 sack")
+
+    def test_fixed_full_destination_keeps_partially_emptied_pouch(self):
+        h = self.emptying("1 sack")
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("You empty the contents of a leather pouch into a large sack.")
+        h.process("Not everything in a leather pouch was able to fit in a large sack.")
+        self.confirm_empty_response(h)
+        self.assertEqual(h.mode_changes, ["disable"])
+        self.assertNotIn("drop pouch", h.commands)
+
+    def test_empty_special_destination_missing_stops_without_advancing_source(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process('You don\'t see a "1 sack" anywhere.')
+        self.assertEqual(h.mode_changes, ["disable"])
+        self.assertEqual(h.state_values["corpse"], 1)
+        self.assertNotIn("drop pouch", h.commands)
+
+    def test_already_empty_special_container_is_dropped(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("A leather pouch has nothing in it.")
+        self.assertEqual(h.commands[-1], "drop pouch")
+
+    def test_special_empty_cleanup_finishes_after_confirmed_drop(self):
+        h = self.emptying()
+        item = h.lua.table_from({"name": "a leather pouch", "route": "special", "route_target": "pouch"})
+        h.state_values["held_items"] = h.lua.table_from([item])
+        h.process('You don\'t see a "2 corpse" anywhere.')
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "empty pouch into 1 sack")
+        h.process("You empty the contents of a leather pouch into a large sack.")
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "drop pouch")
+        h.process("You drop a leather pouch.")
+        self.assertEqual(h.mode_changes, ["disable"])
+        self.assertEqual(h.notifications[-1], ("Completed", "Loot collection finished"))
+
+    def test_empty_noncontainer_fallback_rotates_put_destination(self):
+        h = self.emptying()
+        h.process("You take a cotton armband from the corpse of a bandit.")
+        h.process("You can't empty a cotton armband.  You can only empty containers.")
+        h.process("There is not enough room to put the cotton armband in a large sack.")
+        self.assertEqual(h.commands[-1], "put armband in 2 sack")
+
+    def test_special_empty_with_no_free_hand_puts_item_away(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("Your hands must be empty to do that.")
+        self.assertEqual(h.commands[-1], "put pouch in 1 sack")
+        self.assertNotIn("drop pouch", h.commands)
+
+    def test_partial_empty_can_arrive_in_same_message_as_success(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("You empty the contents of a leather pouch into a large sack. "
+                  "Not everything in a leather pouch was able to fit in a large sack.")
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "empty pouch into 2 sack")
+        self.assertNotIn("drop pouch", h.commands)
+
+    def test_full_empty_destination_without_success_line_rotates(self):
+        h = self.emptying()
+        h.process("You take a leather pouch from the corpse of a bandit.")
+        h.process("There is not enough room to put the contents in a large sack.")
+        self.confirm_empty_response(h)
+        self.assertEqual(h.commands[-1], "empty pouch into 2 sack")
+
+    def test_special_empty_requires_boolean_and_special_configuration(self):
+        for args in ((".", "special_empty:yes"), (".", "special_empty:true")):
+            with self.subTest(args=args):
+                h = LootHarness(*args)
+                self.assertEqual(h.mode_changes, ["disable"])
+                self.assertEqual(h.commands, [])
+
     def test_special_requires_destination(self):
         h = LootHarness(".", "special:pouch")
 

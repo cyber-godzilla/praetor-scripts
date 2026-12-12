@@ -11,8 +11,8 @@ until the current leg's pace count is met, then starts the next leg.
 A bare direction is a single pace, so 's' and 's:1' mean the same thing. Legs
 run in the order given.
 
-Progress is counted from 'You arrive', not from commands sent, so a drag that
-never lands never advances the run. When a leg stalls — an animal blocking the
+Progress is counted from 'You arrive' or from a drag announcement followed by
+the dark room message. When a leg stalls — an animal blocking the
 way, a closed gate, water too deep — the mode notifies once and stops sending.
 Clear the blocker however you like, then drag one room yourself: that arrival
 counts as a pace and the loop picks up again on the next unbusy. A retreat does
@@ -68,6 +68,7 @@ end
 -- mode out of the way while they fight or open whatever is in the way.
 local function stall(reason)
     clear_stuck_timer()
+    state.set('dragging', false)
     if state.get('paused') then return end
     state.set('paused', true)
     notify('Cannot proceed', reason)
@@ -76,6 +77,7 @@ end
 local function send_drag()
     local leg = legs[state.get('leg')]
     clear_stuck_timer()
+    state.set('dragging', false)
     send('drag ' .. state.get('what') .. ' ' .. leg.dir)
     state.set('stuck_timer', set_timeout(function()
         stall('No arrival after dragging ' .. leg.dir)
@@ -117,33 +119,42 @@ function M.on_stop()
     clear_stuck_timer()
 end
 
+-- A manual drag after clearing a stall also counts and resumes the run.
+local function arrive()
+    clear_stuck_timer()
+    state.set('dragging', false)
+    state.set('paused', false)
+
+    local leg = state.get('leg')
+    local paced = state.get('paced') + 1
+    if paced < legs[leg].count then
+        state.set('paced', paced)
+        return
+    end
+
+    if leg >= #legs then
+        -- Pause before handing off so a trailing unbusy cannot send again.
+        state.set('paused', true)
+        notify('Completed', 'drag_paces finished')
+        after.finish()
+        return
+    end
+    state.set('leg', leg + 1)
+    state.set('paced', 0)
+end
+
 M.reactions = {
-    -- The room actually changed, so this is a pace. It also clears a stall:
-    -- unsticking by hand and dragging one room resumes the run.
     {
-        match = drag.arrived,
+        match = drag.dragging,
         action = function()
-            clear_stuck_timer()
-            state.set('paused', false)
-
-            local leg = state.get('leg')
-            local paced = state.get('paced') + 1
-            if paced < legs[leg].count then
-                state.set('paced', paced)
-                return
-            end
-
-            if leg >= #legs then
-                -- Pause before handing off so a trailing unbusy cannot squeeze
-                -- one more drag out between here and the mode switch.
-                state.set('paused', true)
-                notify('Completed', 'drag_paces finished')
-                after.finish()
-                return
-            end
-            state.set('leg', leg + 1)
-            state.set('paced', 0)
+            state.set('dragging', true)
         end,
+    },
+    {match = drag.arrived, action = arrive},
+    {
+        match = drag.dark,
+        condition = function() return state.get('dragging') end,
+        action = arrive,
     },
     -- A named failure stalls straight away instead of waiting out STUCK_MS.
     {

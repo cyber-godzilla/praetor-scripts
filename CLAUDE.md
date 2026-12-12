@@ -14,6 +14,13 @@ Scripts are loaded by Praetor from configurable directories. Each `.lua` file th
 - Use only the `cyber-godzilla` identity for human or local Git authorship, committer and tagger metadata, co-author attribution, and cryptographic signing. GitHub-generated metadata created by the checked-in release automation may use GitHub's `noreply` identity.
 - Before any operation that creates or rewrites commits or tags, verify the effective Git name, email, and signing identity. If any identity is missing, ambiguous, or does not belong to `cyber-godzilla`, stop without performing the operation; do not fall back to the machine's user or global Git identity.
 
+## Public Documentation Scope
+
+Keep public documentation focused on using the provided scripts in Praetor and
+using this repository as a source for building scripts. Keep local analysis
+reports, collected gameplay data, and log-import tools outside public changes.
+Runtime tracking must work without a bundled historical dataset or importer.
+
 ## Script Structure
 
 A mode file returns a table:

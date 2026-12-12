@@ -12,6 +12,7 @@ Every other argument is a key:value token and may appear in any position:
   stow_start:<n>        -- first numbered ordinary-loot container (default: 1)
   drop:<item|list>      -- taken items matching this list are dropped
   special:<item|list>   -- taken items matching this list go to special_dest
+  special_empty:<bool>  -- try emptying special items; drop emptied containers
   special_dest:<dest>   -- a literal destination such as "1 sack", or a bare
                            container type such as sack that rotates from 1
 
@@ -19,10 +20,11 @@ Every other argument is a key:value token and may appear in any position:
 ]]
 local loot_tables = require('lib_loot')
 local after = require('lib_after')
+local empty = require('lib_empty')
 
 local M = {}
 
-M.usage = '<item|alias> [start:<corpse#>] [from:<noun>] [stow:<container>] [stow_start:<n>] [drop:<item|list>] [special:<item|list> special_dest:<destination>]'
+M.usage = '<item|alias> [start:<corpse#>] [from:<noun>] [stow:<container>] [stow_start:<n>] [drop:<item|list>] [special:<item|list> special_dest:<destination>] [special_empty:true|false]'
 M.desc = 'Take and route loot from every corpse, rotating containers as they fill'
 M.chains = true
 
@@ -38,6 +40,7 @@ local option_keys = {
     drop = true,
     special = true,
     special_dest = true,
+    special_empty = true,
 }
 
 local function split_list(value)
@@ -58,6 +61,7 @@ local function parse_args(args)
         drop = {},
         special = {},
         special_dest = '',
+        special_empty = false,
     }
 
     for _, arg in ipairs(args) do
@@ -81,6 +85,11 @@ local function parse_args(args)
             elseif key == 'special' then
                 config.special = split_list(value)
                 if #config.special == 0 then return nil, 'special: needs at least one item' end
+            elseif key == 'special_empty' then
+                if value ~= 'true' and value ~= 'false' then
+                    return nil, 'special_empty: needs true or false'
+                end
+                config.special_empty = value == 'true'
             elseif key == 'special_dest' then
                 if value == '' then return nil, 'special_dest: needs a destination' end
                 config.special_dest = value
@@ -103,6 +112,10 @@ local function parse_args(args)
     end
     if config.special_dest ~= '' and #config.special == 0 then
         return nil, 'special_dest: needs a special:<item|list>'
+    end
+
+    if config.special_empty and #config.special == 0 then
+        return nil, 'special_empty:true needs special: and special_dest:'
     end
 
     return config
@@ -216,8 +229,37 @@ route_current = function(cleanup)
         state.set('awaiting', cleanup and 'cleanup_drop' or 'drop')
         send('drop ' .. current.route_target)
     elseif current.route == 'special' then
-        state.set('awaiting', cleanup and 'cleanup_special' or 'special')
-        send('put ' .. current.route_target .. ' in ' .. special_destination())
+        if state.get('special_empty') and not current.skip_empty then
+            state.set('awaiting', 'empty_special')
+            local function keep_item()
+                current.skip_empty = true
+                route_current(cleanup)
+            end
+            empty.start(current.route_target, special_destination(), {
+                done = function()
+                    state.set('awaiting', cleanup and 'cleanup_drop' or 'drop')
+                    send('drop ' .. current.route_target)
+                end,
+                not_container = keep_item,
+                hands = keep_item,
+                full = function()
+                    if not state.get('special_rotates') then
+                        notify('Cannot proceed', 'loot stopped: special destination is full; keeping remaining contents')
+                        set_mode('disable')
+                        return
+                    end
+                    state.set('special_index', state.get('special_index') + 1)
+                    route_current(cleanup)
+                end,
+                error = function(text)
+                    notify('Cannot proceed', 'loot stopped while emptying: ' .. text)
+                    set_mode('disable')
+                end,
+            })
+        else
+            state.set('awaiting', cleanup and 'cleanup_special' or 'special')
+            send('put ' .. current.route_target .. ' in ' .. special_destination())
+        end
     elseif cleanup and main_destination() then
         state.set('awaiting', 'cleanup_stow')
         send('put ' .. command_name(current.name) .. ' in ' .. main_destination())
@@ -260,6 +302,7 @@ local function abort(message)
 end
 
 function M.on_start(args)
+    empty.cancel()
     args = after.parse(args)
 
     local config, err = parse_args(args)
@@ -280,6 +323,7 @@ function M.on_start(args)
     state.set('drop', config.drop)
     state.set('special', config.special)
     state.set('special_dest', config.special_dest)
+    state.set('special_empty', config.special_empty)
     state.set('special_rotates', special_rotates)
     state.set('special_container', special_rotates and config.special_dest or '')
     state.set('special_index', 1)
@@ -502,5 +546,8 @@ M.reactions = {
         end,
     },
 }
+
+M.reactions = empty.before(M.reactions)
+M.on_stop = empty.cancel
 
 return M

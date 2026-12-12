@@ -8,7 +8,7 @@ The current scripts require Praetor v0.5.2 or newer. Reaction patterns may use
 
 These scripts assume certain in-game macros are configured on your character. Combat modes will not work without them.
 
-**All combat modes** (macro, chain_macro, falx_macro, lizard_macro):
+**All combat modes** (macro, chain_macro, falx_macro, hoplite_macro, lizard_macro):
 - `at1`-`at6` -- Attack rotation slots (chain_macro also uses `at7`)
 - `app1` -- Approach first target ('app 1 <target>' or your weapon's approach move)
 - `adv1` -- Advance toward first target (Melee advance, 'advance 1 <target>')
@@ -19,6 +19,10 @@ These scripts assume certain in-game macros are configured on your character. Co
 While any combat mode is active, complete armor absorptions are accumulated in
 the persistent `armor_absorb` data map, keyed by the armor description shown in
 the combat result. View or export it from Praetor's Persistent Data screen.
+
+**Hoplite macro:** Start with `/mode hoplite_macro` or `/mode hoplite_macro nokill`.
+It cycles through `at1`–`at6` and sends `wary` when the game reports that
+you are already in berserk stance.
 
 **Falx macro only:**
 - `st1` -- Stun first target ('bash 1 <target> head')
@@ -34,7 +38,7 @@ the combat result. View or export it from Praetor's Persistent Data screen.
 - `board` -- Rotates locksmithing skills on the board, optionally accepts and completes jobs. Pass `no_jobs` to just train.
 - `lock_job` -- Accepts a locksmithing job from an NPC. `/mode lock_job citizen|trader|sailor`
 - `wire_to_picks` -- Forges broken wires from lockpick fashioning into functional lockpicks.
-- `unlock_all` -- Work on containers in hand, then sort them into successful and rejected destinations. Use `here` to get from or drop on the floor. `/mode unlock_all targets:chest|coffer from:wagon done:"finished sack" reject:"reject sack" open:true stow:neckpouch`
+- `unlock_all` -- Work on containers in hand, then sort them into successful and rejected destinations. Use `here` to get from or drop on the floor. Add `study:true` to study each container before every unjam attempt. With `open:true`, add `empty_into:<container>` to transfer contents before sorting the opened container. `/mode unlock_all targets:chest|coffer from:wagon done:"finished sack" reject:"reject sack" open:true`
 - `unlock_toss` -- Work on containers in hand, then toss successful and rejected ones in different directions. `/mode unlock_toss targets:chest|coffer from:here done:n reject:s open:false`
 - `unlock_floor_pass` -- Leave containers on the floor, unjam all of them, then unlock all of them. `/mode unlock_floor_pass targets:chest|coffer|trunk`
 - `unlock_floor_each` -- Leave containers on the floor, unjamming and unlocking each one before continuing. `/mode unlock_floor_each targets:chest|coffer|trunk`
@@ -47,8 +51,9 @@ the combat result. View or export it from Praetor's Persistent Data screen.
 - `learn_languages` -- Repeats language lesson phrases from man/woman teachers.
 
 **Utility:**
-- `loot` -- Loops through corpses taking pipe-delimited items, with drop, special-destination, and rotating ordinary stowage rules. Drop and special commands use their matching configured substring as the item noun. A bare `special_dest:sack` rotates through numbered sacks; a destination such as `special_dest:"1 sack"` stays fixed. The mode finishes by checking `inhand` and routing any loot still held. `/mode loot . stow:sack stow_start:2 special:pouch|armband special_dest:"1 sack" drop:sack|junk|garbage`
+- `loot` -- Loops through corpses taking pipe-delimited items, with drop, special-destination, and rotating ordinary stowage rules. Drop and special commands use their matching configured substring as the item noun. A bare `special_dest:sack` rotates through numbered sacks; a destination such as `special_dest:"1 sack"` stays fixed. Add `special_empty:true` to try emptying special items into their destination: emptied containers are dropped, and items that cannot be emptied are put away. If contents only partly fit, a rotating special destination advances and retries the remaining contents. The mode finishes by checking `inhand` and routing any loot still held. `/mode loot . stow:sack stow_start:2 special:pouch|armband special_dest:"1 sack" drop:sack|junk|garbage`
 - `wagon` -- Sells wagon contents to a vendor. Supports aliases in `lib_wagon.lua`.
+- `condense_containers` -- Uses `match` to condense same-location containers into the minimum number. `/mode condense_containers sack`
 - `empty_containers` -- Empties all containers of a type between containers. `/mode empty_containers sack wagon wagon`
 - `drag_paces` -- Drags an item along a path one room at a time, for loads that cannot be pulled like a wagon. `/mode drag_paces sled n:3 e:8 s`
 - `toss_sacks` -- Gets and tosses every item of a type in a direction. `/mode toss_sacks north what:pouch`. Pass `from:<container>` to get out of a container and `try_drag:true` to drag it along after each toss.
@@ -56,6 +61,24 @@ the combat result. View or export it from Praetor's Persistent Data screen.
 - `repeat` -- Sends `.` (a repeat-last-command macro) every time you're no longer busy.
 - `idle` -- Waits for fatigue to recover, then runs a completion handoff.
 - `disable` -- Stops all automation.
+
+For example, empty unlocked containers into a wagon before putting the containers
+away, or empty looted pouches into numbered sacks while storing armbands:
+
+```text
+/mode unlock_all targets:chest|coffer from:here done:"finished sack" reject:"reject sack" open:true empty_into:wagon
+/mode loot . special:pouch|armband special_dest:sack special_empty:true
+```
+
+`empty_into:` is optional and requires `open:true` when non-empty. If emptying
+needs a free hand, `unlock_all` temporarily puts the lockpick in that destination
+and retrieves it before the next container. A full destination stops the mode
+with the remaining contents still in the source container. Omit `empty_into:`
+or leave it empty to keep the normal open-and-sort workflow.
+
+For special loot, use `special_dest:sack` to advance through `1 sack`, `2 sack`,
+and so on. An explicitly numbered destination such as `special_dest:"1 sack"`
+stays fixed and stops if it fills. Special emptying is off by default.
 
 **Navigation:**
 - `east_to_romulus` / `fran_to_ne` / `fran_ne_to_bath` -- Automated travel routes.
@@ -93,7 +116,7 @@ Modes gain this behavior by importing `lib_after.lua`: call
 `after.parse(args)` in `on_start` to strip the token, and `after.finish()`
 in place of `set_mode('disable')` at each completion point. Some modes pass
 a fallback (e.g. `after.finish('idle')`) to chain somewhere other than
-`disable` by default. Combat macros (`macro`, `chain_macro`, `falx_macro`,
+`disable` by default. Combat macros (`macro`, `chain_macro`, `falx_macro`, `hoplite_macro`,
 `lizard_macro`) run indefinitely and have no completion
 point, so they do not support completion suffixes (except `lizard_macro`, which ends
 when fatigue runs out, chaining to `idle` by default).
@@ -165,7 +188,7 @@ reads these optional fields off the mode table when it loads a script:
 ```lua
 local M = {}
 
-M.usage = '<item|alias> [start:<corpse#>] [from:<noun>] [stow:<container>] [stow_start:<n>] [drop:<item|list>] [special:<item|list> special_dest:<destination>]'
+M.usage = '<item|alias> [start:<corpse#>] [from:<noun>] [stow:<container>] [stow_start:<n>] [drop:<item|list>] [special:<item|list> special_dest:<destination>] [special_empty:true|false]'
 M.desc = 'Take and route loot from every corpse, rotating containers as they fill'
 M.chains = true
 M.hidden = false   -- true keeps it out of the hint; it still runs

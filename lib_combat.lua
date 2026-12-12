@@ -5,7 +5,7 @@ local C = {}
 local WATCHDOG_OVERLAP_MS = 1000
 local ADVANCE_RETRY_MS = 3000
 local MUST_STAND_RETRY_MS = 30000
-local DEATH_EVIDENCE_TTL_MS = 3000
+local DEATH_EVIDENCE_TTL_MS = 500
 local active_attack_fn
 local clear_interpose_recovery
 
@@ -298,6 +298,13 @@ function C.attack()
     return false
 end
 
+-- Initialize death metrics and persistence without changing a mode's attack loop.
+function C.start_death_tracking()
+    metrics.track('kills', 'Kills')
+    state.set('recent_death_evidence', nil)
+    state.persist('zombie_stone_drops')
+end
+
 -- Watchdog: kick attack_fn if no command sent in stall_ms.
 -- Recovers from stalls where no [Success:] or unbusy arrives
 -- (e.g. 'You are already engaging' followed by silence).
@@ -320,7 +327,7 @@ function C.start_watchdog(attack_fn, stall_ms, check_ms)
     state.set('interpose_resume_after_query', false)
     state.set('interpose_last_protected', nil)
     state.set('interpose_last_blocker', nil)
-    state.set('recent_death_evidence', nil)
+    C.start_death_tracking()
     local id = set_interval(function()
         local last = state.get('last_command_time') or 0
         if not state.get('combat_no_targets') and time.since(last) > stall_ms then
@@ -588,9 +595,25 @@ end
 -- patterns below are deliberately based on confirmed log sequences; phrases
 -- such as "deadly slash", "fatal jab", and "collapses in shock" also occur in
 -- non-fatal critical hits and must not be accepted on their own.
-local function death_signals(text)
+local function death_signals(text, segmented)
     local signals = {}
     if not text then return signals end
+
+    -- A sweep can contain several critical hits. Never let a target capture
+    -- run through an earlier nonfatal hit into a later fatal hit.
+    if not segmented and text:find('Critical Hit!', 1, true) then
+        local start = 1
+        while true do
+            local boundary = text:find('Critical Hit!', start + 1, true)
+            local part = boundary and text:sub(start, boundary - 1) or text:sub(start)
+            for _, signal in ipairs(death_signals(part, true)) do
+                table.insert(signals, signal)
+            end
+            if not boundary then break end
+            start = boundary
+        end
+        return signals
+    end
 
     local target = text:match('^A .-armband.- falls from (.-)%.$')
     if target then add_death_signal(signals, target, 'drop') end
@@ -632,6 +655,13 @@ local function death_signals(text)
         add_death_signal(signals, name, 'result')
     end
 
+    for name in text:gmatch("You slit (.-)'s throat") do
+        add_death_signal(signals, name, 'result')
+    end
+    for name in text:gmatch('You bash (.-) in the head repeatedly') do
+        add_death_signal(signals, name, 'result')
+    end
+
     -- Older weapon-specific finishers were recorded before target extraction
     -- was added. They are one-death results and do not have the undead drop /
     -- disappearance echoes found in the parsed log corpus.
@@ -670,28 +700,47 @@ function C.track_deaths(text, parsed_signals)
     local added = 0
     for _, signal in ipairs(signals) do
         local duplicate
-        if signal.target then
-            for _, event in ipairs(active) do
-                if event.target == signal.target and not event.sources[signal.source] then
-                    duplicate = event
-                    break
-                end
+        for _, event in ipairs(active) do
+            -- Older weapon-specific finishers may omit an extractable victim.
+            -- Pair those result signals with adjacent attributed drop evidence
+            -- in arrival order, while repeated sources still open new deaths.
+            local same_target = event.target == signal.target
+                or (not event.target and event.sources.result)
+                or (not signal.target and signal.source == 'result')
+            if same_target and not event.sources[signal.source] then
+                duplicate = event
+                break
             end
         end
 
+        local event = duplicate
         if duplicate then
+            duplicate.target = duplicate.target or signal.target
             duplicate.sources[signal.source] = true
             duplicate.at = time.now()
         else
             local sources = {}
             sources[signal.source] = true
-            table.insert(active, {
-                target = signal.target,
-                sources = sources,
-                at = time.now(),
-            })
+            event = {target = signal.target, sources = sources, at = time.now()}
+            table.insert(active, event)
             metrics.inc('kills')
             added = added + 1
+        end
+        -- The two flash messages explicitly attribute the stone to a zombie.
+        -- Keep exact stone descriptions (including size and orbs), and count
+        -- observations independently of whether this signal added a kill.
+        if signal.source == 'disappear' and not event.stone_recorded then
+            local stone = text:match('materializes into (.-)%.$')
+                or text:match('leaving behind (.-)%.$')
+            if stone and signal.target then
+                stone = stone:lower():gsub('^an? ', '')
+                local corpus = state.get('zombie_stone_drops') or {}
+                local drops = corpus[signal.target] or {}
+                drops[stone] = (drops[stone] or 0) + 1
+                corpus[signal.target] = drops
+                state.set('zombie_stone_drops', corpus)
+                event.stone_recorded = true
+            end
         end
     end
     state.set('recent_death_evidence', active)

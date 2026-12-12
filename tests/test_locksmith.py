@@ -82,7 +82,6 @@ class LocksmithTests(unittest.TestCase):
             "done:finished bin",
             "reject:problem bin",
             "open:true",
-            "stow:belt pouch",
         )
         self.acquire_pick(h)
         self.assertEqual(h.commands[-1], "get box from cart")
@@ -91,13 +90,98 @@ class LocksmithTests(unittest.TestCase):
         h.process("You hear a click as the tumbler mechanism releases. [Success: 42]")
         h.process("You are no longer busy.")
         self.assertEqual(h.commands[-1], "open box")
-        h.process("Your hands must be empty to do that.")
-        self.assertEqual(h.commands[-1], "put lockpick in belt pouch")
-        h.process("You put a silver lockpick in a belt pouch.")
         h.process("You open a wooden box.")
         self.assertEqual(h.commands[-1], "put box in finished bin")
         h.process("You put a wooden box in a finished bin.")
+        self.assertEqual(h.commands[-1], "get box from cart")
+        self.assertFalse(any(command.startswith("put lockpick") for command in h.commands))
+
+    def emptying(self, *extra):
+        h = LocksmithHarness("unlock_all", "targets:box", "from:cart",
+                             "done:finished bin", "reject:problem bin", "open:true",
+                             "empty_into:wagon", *extra)
+        self.acquire_pick(h)
+        h.process("You take a wooden box from a cart.")
+        return h
+
+    def opened(self, h):
+        h.process("You hear a click as a tumbler mechanism releases. [Success: 42]")
+        h.process("You are no longer busy.")
+        h.process("You open a wooden box.")
+
+    def test_unlock_all_empties_before_routing(self):
+        h = self.emptying()
+        self.opened(h)
+        self.assertEqual(h.commands[-1], "empty box into wagon")
+        h.process("You empty the contents of a wooden box into a wagon.")
+        self.assertEqual(h.commands[-1], "inhand")
+        self.assertNotIn("put box in finished bin", h.commands)
+        h.process("You are holding a wooden box in your right hand and a silver lockpick in your left hand.")
+        self.assertEqual(h.commands[-1], "put box in finished bin")
+        h.process("You put a wooden box in a finished bin.")
+        self.assertEqual(h.commands[-1], "get box from cart")
+
+    def test_partial_empty_never_routes_source_as_completed(self):
+        h = self.emptying()
+        self.opened(h)
+        h.process("You empty the contents of a wooden box into a wagon.")
+        h.process("Not everything in a wooden box was able to fit in a wagon.")
+        h.process("You are holding a wooden box in your right hand and a silver lockpick in your left hand.")
+        self.assertEqual(h.mode_changes, ["disable"])
+        self.assertNotIn("put box in finished bin", h.commands)
+        self.assertEqual(h.state_values["completed"], 0)
+
+    def test_emptying_can_stow_and_recover_pick_when_hands_need_freeing(self):
+        h = self.emptying()
+        self.opened(h)
+        h.process("Your hands must be empty to do that.")
+        self.assertEqual(h.commands[-1], "put lockpick in wagon")
+        h.process("You put a silver lockpick in a wagon.")
+        self.assertEqual(h.commands[-1], "empty box into wagon")
+        h.process("A wooden box has nothing in it.")
+        self.assertEqual(h.commands[-1], "put box in finished bin")
+        h.process("You put a wooden box in a finished bin.")
         self.assertEqual(h.commands[-1], "get my lockpick")
+        h.process("You take a silver lockpick.")
+        self.assertEqual(h.commands[-1], "get box from cart")
+
+    def test_already_opened_container_still_empties(self):
+        for text in ("It is already unlocked and open.", "It is already open."):
+            with self.subTest(text=text):
+                h = self.emptying()
+                if text == "It is already open.":
+                    h.process("It is already unlocked.")
+                h.process(text)
+                self.assertEqual(h.commands[-1], "empty box into wagon")
+
+    def test_empty_into_requires_open_and_empty_value_disables_it(self):
+        h = LocksmithHarness("unlock_all", "targets:box", "from:cart", "done:here",
+                             "reject:here", "open:false", "empty_into:wagon")
+        self.assertEqual(h.commands, [])
+        self.assertIn("empty_into: requires open:true", h.logs[-1])
+        h = LocksmithHarness("unlock_all", "targets:box", "from:cart", "done:here",
+                             "reject:here", "open:true", "empty_into:")
+        self.acquire_pick(h)
+        h.process("You take a wooden box from a cart.")
+        self.opened(h)
+        self.assertEqual(h.commands[-1], "drop box")
+
+    def test_toss_opens_without_stowing_lockpick(self):
+        h = LocksmithHarness(
+            "unlock_toss", "targets:coffer", "from:here",
+            "done:n", "reject:s", "open:true",
+        )
+        self.acquire_pick(h)
+        h.process("You take a bronze coffer.")
+        h.process("You hear a click as a tumbler mechanism releases. [Success: 55]")
+        h.process("You are no longer busy.")
+        self.assertEqual(h.commands[-1], "open coffer")
+        h.process("You open a bronze coffer.")
+        self.assertEqual(h.commands[-1], "toss coffer n")
+        h.process("You toss a bronze coffer north.")
+        self.assertEqual(h.commands[-1], "get coffer")
+        self.assertEqual(h.commands.count("get my lockpick"), 1)
+        self.assertFalse(any(command.startswith("put lockpick") for command in h.commands))
 
     def test_toss_routes_success_and_difficulty_100_to_different_rooms(self):
         h = LocksmithHarness(
@@ -131,8 +215,33 @@ class LocksmithTests(unittest.TestCase):
         self.acquire_pick(h)
         h.process("You take a chest from a pile.")
         h.process("This lock is jammed.")
-        self.assertEqual(h.commands[-1], "unjam chest with lockpick")
+        self.assertEqual(h.commands[-2:], ["unlock chest with lockpick", "unjam chest with lockpick"])
         h.process("There is nothing jammed open.")
+        self.assertEqual(h.commands[-1], "unlock chest with lockpick")
+
+    def test_carry_studies_before_each_unjam_attempt(self):
+        h = LocksmithHarness(
+            "unlock_all",
+            "targets:chest",
+            "from:pile",
+            "done:here",
+            "reject:here",
+            "open:false",
+            "study:true",
+        )
+        self.acquire_pick(h)
+        h.process("You take a chest from a pile.")
+        h.process("This lock is jammed.")
+        self.assertEqual(h.commands[-1], "study chest")
+        h.process("You are no longer busy.")
+        self.assertEqual(h.commands[-1], "unjam chest with lockpick")
+        h.process("You manage to jam the mechanism even more.")
+        h.process("You are no longer busy.")
+        self.assertEqual(h.commands[-1], "study chest")
+        h.process("You are no longer busy.")
+        self.assertEqual(h.commands[-1], "unjam chest with lockpick")
+        h.process("You feel an obstruction release.")
+        h.process("You are no longer busy.")
         self.assertEqual(h.commands[-1], "unlock chest with lockpick")
 
     def test_floor_pass_unjams_all_before_restarting_at_first_unlock(self):

@@ -5,7 +5,7 @@ Nothing about the batch is inferred from character variables or hard-coded
 containers. Every run names its targets, and workflows that move containers
 also name their source and both dispositions.
 
-  /mode unlock_all targets:chest|coffer from:wagon done:"large sack" reject:"worn sack" open:true stow:neckpouch
+  /mode unlock_all targets:chest|coffer from:wagon done:"large sack" reject:"worn sack" open:true
   /mode unlock_toss targets:chest|coffer from:here done:n reject:s open:false
   /mode unlock_floor_pass targets:chest|coffer|trunk
   /mode unlock_floor_each targets:chest|coffer|trunk
@@ -19,6 +19,7 @@ immediately. Ordinary unlock failures retry unless Success is 100.
 ]]
 local strings = require('lib_strings')
 local after = require('lib_after')
+local empty = require('lib_empty')
 
 local B = {}
 
@@ -52,14 +53,18 @@ end
 local function parse_args(workflow, args)
     local allowed = floor_workflows[workflow]
         and {targets = true}
-        or {targets = true, from = true, done = true, reject = true, open = true, stow = true}
+        or {targets = true, from = true, done = true, reject = true, open = true}
+    if workflow == 'carry' then
+        allowed.study = true
+        allowed.empty_into = true
+    end
     local values = {}
 
     for _, arg in ipairs(args) do
         local key, value = arg:match('^(.-):(.*)$')
         if not key then return nil, 'expected a named argument, got "' .. arg .. '"' end
         if not allowed[key] then return nil, 'unknown option "' .. key .. ':"' end
-        if value == '' then return nil, key .. ': needs a value' end
+        if value == '' and key ~= 'empty_into' then return nil, key .. ': needs a value' end
         if values[key] ~= nil then return nil, key .. ': specified more than once' end
         values[key] = value
     end
@@ -78,8 +83,6 @@ local function parse_args(workflow, args)
     end
     local open, err = parse_bool('open', values.open)
     if err then return nil, err end
-    if open and not values.stow then return nil, 'stow: is required when open:true' end
-    if not open and values.stow then return nil, 'stow: only applies when open:true' end
 
     local done, reject
     if workflow == 'carry' then
@@ -95,8 +98,13 @@ local function parse_args(workflow, args)
     config.from = values.from
     config.done = done
     config.reject = reject
+    if (values.empty_into or '') ~= '' and not open then
+        return nil, 'empty_into: requires open:true'
+    end
+    config.empty_into = values.empty_into or ''
     config.open = open
-    config.stow = values.stow
+    config.study, err = parse_bool('study', values.study or 'false')
+    if err then return nil, err end
     return config
 end
 
@@ -152,6 +160,15 @@ local function send_carry_unjam()
     send('unjam ' .. current_target() .. ' with lockpick')
 end
 
+local function attempt_carry_unjam()
+    if state.get('study') then
+        state.set('phase', 'carry_study_busy')
+        send('study ' .. current_target())
+    else
+        send_carry_unjam()
+    end
+end
+
 local function send_open()
     state.set('phase', 'opening')
     send('open ' .. current_target())
@@ -162,19 +179,37 @@ local function send_disposition(which)
     send(command_for_destination(state.get(which)))
 end
 
-local function next_carried_container()
-    if state.get('pick_stowed') then
-        state.set('phase', 'pick_for_next')
-        send('get my lockpick')
-    else
-        send_take()
+local function after_open()
+    local destination = state.get('empty_into')
+    if not destination or destination == '' then
+        send_disposition('done')
+        return
     end
+    state.set('phase', 'emptying')
+    empty.start(current_target(), destination, {
+        done = function() send_disposition('done') end,
+        full = function() abort('empty_into destination is full; keeping remaining contents') end,
+        hands = function()
+            if state.get('empty_pick_stowed') then
+                abort('hands are still full after stowing the lockpick')
+                return
+            end
+            state.set('phase', 'stowing_empty_pick')
+            send('put lockpick in ' .. destination)
+        end,
+        error = function(text) abort('could not empty container: ' .. text) end,
+    })
 end
 
 local function mark_carried(which)
     if which == 'done' then state.set('completed', state.get('completed') + 1)
     else state.set('skipped', state.get('skipped') + 1) end
-    next_carried_container()
+    if state.get('empty_pick_stowed') then
+        state.set('phase', 'pick_for_next')
+        send('get my lockpick')
+    else
+        send_take()
+    end
 end
 
 local send_floor_action
@@ -233,7 +268,7 @@ end
 
 local function resume_after_pick(phase)
     if phase == 'carry_unlock_busy' then send_carry_unlock()
-    elseif phase == 'carry_unjam_busy' then send_carry_unjam()
+    elseif phase == 'carry_unjam_busy' then attempt_carry_unjam()
     elseif phase == 'floor_unlock_busy' then send_floor_unlock()
     elseif phase == 'floor_unjam_busy' then send_floor_unjam(false)
     elseif phase == 'floor_repair_unjam_busy' then send_floor_unjam(true)
@@ -241,6 +276,7 @@ local function resume_after_pick(phase)
 end
 
 local function on_start(workflow, args)
+    empty.cancel()
     args = after.parse(args)
     state.set('workflow', workflow)
     local config, err = parse_args(workflow, args)
@@ -251,12 +287,13 @@ local function on_start(workflow, args)
     state.set('done', config.done)
     state.set('reject', config.reject)
     state.set('open', config.open)
-    state.set('stow', config.stow)
+    state.set('empty_into', config.empty_into)
+    state.set('empty_pick_stowed', false)
+    state.set('study', config.study)
     state.set('target_index', 1)
     state.set('item_index', 1)
     state.set('completed', 0)
     state.set('skipped', 0)
-    state.set('pick_stowed', false)
     state.set('pass', config.workflow == 'floor_pass' and 'unjam' or 'each')
     reset_attempt()
     state.set('phase', 'pick_initial')
@@ -334,7 +371,7 @@ local reactions = {
         end,
         action = function()
             reset_attempt()
-            if state.get('phase') == 'carry_unlock_busy' then send_carry_unjam()
+            if state.get('phase') == 'carry_unlock_busy' then attempt_carry_unjam()
             else send_floor_unjam(true) end
         end,
     },
@@ -363,13 +400,13 @@ local reactions = {
         action = function(text)
             if state.get('phase') == 'floor_unlock_busy' then floor_advance(false)
             elseif state.get('open') and not text:find('and open', 1, true) then send_open()
-            else send_disposition('done') end
+            else after_open() end
         end,
     },
     {
         match = 'It is already open.',
         condition = function() return state.get('phase') == 'opening' end,
-        action = function() send_disposition('done') end,
+        action = after_open,
     },
     {
         match = {'You take * lockpick', 'You are already carrying * lockpick'},
@@ -378,8 +415,8 @@ local reactions = {
             return phase == 'pick_initial' or phase == 'pick_recover' or phase == 'pick_for_next'
         end,
         action = function()
-            state.set('pick_stowed', false)
             local phase = state.get('phase')
+            state.set('empty_pick_stowed', false)
             if phase == 'pick_recover' then
                 local resume = state.get('resume_phase')
                 state.set('resume_phase', nil)
@@ -414,25 +451,17 @@ local reactions = {
         action = function() send_carry_unlock() end,
     },
     {
-        match = 'Your hands must be empty',
-        condition = function() return state.get('phase') == 'opening' end,
-        action = function()
-            state.set('phase', 'stowing_pick')
-            send('put lockpick in ' .. state.get('stow'))
-        end,
-    },
-    {
         match = 'You put',
-        condition = function() return state.get('phase') == 'stowing_pick' end,
+        condition = function() return state.get('phase') == 'stowing_empty_pick' end,
         action = function()
-            state.set('pick_stowed', true)
-            send_open()
+            state.set('empty_pick_stowed', true)
+            after_open()
         end,
     },
     {
         match = 'You open',
         condition = function() return state.get('phase') == 'opening' end,
-        action = function() send_disposition('done') end,
+        action = after_open,
     },
     {
         match = {'You drop', 'You put', 'You toss'},
@@ -469,8 +498,8 @@ local reactions = {
                 end
                 return
             end
-            if phase == 'stowing_pick' then
-                abort('lockpick stow destination not found')
+            if phase == 'stowing_empty_pick' then
+                abort('empty_into destination not found')
                 return
             end
             if phase == 'disposing_done' or phase == 'disposing_reject' then
@@ -482,15 +511,11 @@ local reactions = {
         match = 'There is not enough room to put',
         condition = function()
             local phase = state.get('phase')
-            return phase == 'stowing_pick' or phase == 'disposing_done' or
+            return phase == 'stowing_empty_pick' or phase == 'disposing_done' or
                 phase == 'disposing_reject'
         end,
         action = function()
-            if state.get('phase') == 'stowing_pick' then
-                abort('lockpick stow destination is full')
-            else
-                abort('destination is full while holding ' .. current_target())
-            end
+            abort('destination is full while holding ' .. current_target())
         end,
     },
     {
@@ -502,7 +527,8 @@ local reactions = {
         action = function()
             local phase = state.get('phase')
             if phase == 'carry_unlock_busy' then send_carry_unlock()
-            elseif phase == 'carry_unjam_busy' then send_carry_unjam()
+            elseif phase == 'carry_unjam_busy' then attempt_carry_unjam()
+            elseif phase == 'carry_study_busy' then send_carry_unjam()
             elseif phase == 'carry_unlock_wait' then send_carry_unlock()
             elseif phase == 'carry_open_wait' then send_open()
             elseif phase == 'carry_done_wait' then send_disposition('done')
@@ -519,6 +545,8 @@ local reactions = {
     },
 }
 
+reactions = empty.before(reactions)
+
 function B.mode(workflow, metadata)
     if not moving_workflows[workflow] and not floor_workflows[workflow] then
         error('unknown locksmith workflow: ' .. tostring(workflow))
@@ -529,6 +557,7 @@ function B.mode(workflow, metadata)
         chains = true,
         on_start = function(args) on_start(workflow, args) end,
         reactions = reactions,
+        on_stop = empty.cancel,
     }
 end
 

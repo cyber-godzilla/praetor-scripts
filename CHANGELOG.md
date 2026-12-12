@@ -11,6 +11,8 @@ new arguments, patch for fixes.
 
 ### Added
 
+- `condense_containers` packs same-location room containers into the minimum
+  number and reports the before-and-after count.
 - All combat macros now persist complete armor-absorption counts by armor
   description, including every absorption in multi-strike results.
 

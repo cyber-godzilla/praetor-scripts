@@ -40,16 +40,18 @@ class ModeHarness:
         self.timers = []
         self.state_values = {}
         self.metric_values = {}
+        self.persisted_keys = set()
+        self.tracked_metrics = {}
 
         state = self.lua.table()
         state.get = lambda key: self.state_values.get(key)
         state.set = lambda key, value: self.state_values.__setitem__(key, value)
-        state.persist = lambda _key: None
+        state.persist = self.persisted_keys.add
         state.unpersist = lambda _key: None
         state.display = lambda *_args: None
 
         metrics = self.lua.table()
-        metrics.track = lambda *_args: None
+        metrics.track = lambda key, label: self.tracked_metrics.__setitem__(key, label)
         metrics.inc = self._metric_inc
         metrics.dec = lambda key: self._metric_inc(key, -1)
         metrics.set = lambda key, value: self.metric_values.__setitem__(key, value)
@@ -450,6 +452,102 @@ class CombatRecoveryTests(unittest.TestCase):
                 h = ModeHarness("macro")
                 h.process(f"[Success: 5, Roll: 80] You sweep your falx! {variant}")
                 self.assertEqual(h.metric_values["kills"], 1)
+
+    def test_nonfatal_hit_before_fatal_hit_does_not_corrupt_victim(self):
+        for mode in ("macro", "chain_macro", "falx_macro", "lizard_macro"):
+            with self.subTest(mode=mode):
+                h = ModeHarness(mode)
+                h.process("A wool armband falls from a rotting recruit.")
+                h.process(
+                    "[Success: 5, 5, Roll: 80] You sweep your falx! "
+                    "Critical Hit! A reeking recruit stumbles from a scalp wound. "
+                    "Critical Hit! a rotting recruit's skull is parted by your falx."
+                )
+                h.process(
+                    "As a rotting recruit falls, a brilliant flash of light fills "
+                    "the area, dissipating as it materializes into a smooth green orb."
+                )
+                self.assertEqual(h.metric_values["kills"], 1)
+                self.assertEqual(
+                    h.state_values["zombie_stone_drops"]["rotting recruit"]["smooth green orb"], 1
+                )
+
+    def test_stone_only_armband_only_and_combined_deaths(self):
+        for mode in ("macro", "chain_macro", "falx_macro", "lizard_macro"):
+            with self.subTest(mode=mode):
+                h = ModeHarness(mode)
+                h.process("A wool armband falls from a reeking recruit.")
+                h.process(
+                    "As a rotting axeman falls, a brilliant flash of light fills "
+                    "the area, dissipating as it materializes into a tiny deep blue stone."
+                )
+                h.process("A linen armband falls from the corpse of a decayed auxiliary.")
+                h.process(
+                    "The corpse of a decayed auxiliary falls back among the piles "
+                    "of the dead with a flash, leaving behind a tiny smooth green orb."
+                )
+                self.assertEqual(h.metric_values["kills"], 3)
+                self.assertIn("zombie_stone_drops", h.persisted_keys)
+                drops = h.state_values["zombie_stone_drops"]
+                self.assertIsNone(drops["reeking recruit"])
+                self.assertEqual(drops["rotting axeman"]["tiny deep blue stone"], 1)
+                self.assertEqual(drops["decayed auxiliary"]["tiny smooth green orb"], 1)
+                h.mode.on_stop()
+                h.mode.on_start(h.lua.table())
+                self.assertEqual(h.state_values["zombie_stone_drops"]["rotting axeman"]["tiny deep blue stone"], 1)
+
+    def test_legacy_finisher_drop_echoes_count_once_in_either_order(self):
+        for mode in ("macro", "chain_macro", "falx_macro", "lizard_macro"):
+            for result in (
+                "You slit a decayed recruit's throat with your blade.",
+                "You bash a decayed recruit in the head repeatedly with your hammer, killing him.",
+                "With massive force, you bring down your hammer!",
+            ):
+                for result_first in (False, True):
+                    with self.subTest(mode=mode, result=result, first=result_first):
+                        h = ModeHarness(mode)
+                        drops = [
+                            "A wool armband falls from a decayed recruit.",
+                            "As a decayed recruit falls, a brilliant flash of light fills "
+                            "the area, dissipating as it materializes into a deep blue stone.",
+                        ]
+                        lines = [result] + drops if result_first else drops + [result]
+                        for line in lines:
+                            h.process(line)
+                        self.assertEqual(h.metric_values["kills"], 1)
+
+    def test_death_evidence_expires_after_half_second(self):
+        h = ModeHarness("macro")
+        h.process("A wool armband falls from a rotting recruit.")
+        h.advance_time(501)
+        h.process(
+            "As a rotting recruit falls, a brilliant flash of light fills "
+            "the area, dissipating as it materializes into a deep blue stone."
+        )
+        self.assertEqual(h.metric_values["kills"], 2)
+
+    def test_simultaneous_identical_deaths_match_separate_evidence(self):
+        h = ModeHarness("macro")
+        for _ in range(2):
+            h.process("A wool armband falls from a rotting recruit.")
+        h.advance_time(100)
+        for _ in range(2):
+            h.process(
+                "As a rotting recruit falls, a brilliant flash of light fills "
+                "the area, dissipating as it materializes into a deep blue stone."
+            )
+        self.assertEqual(h.metric_values["kills"], 2)
+        self.assertEqual(h.state_values["zombie_stone_drops"]["rotting recruit"]["deep blue stone"], 2)
+
+    def test_two_identical_stone_only_deaths_record_two_drops(self):
+        h = ModeHarness("macro")
+        for _ in range(2):
+            h.process(
+                "As a rotting recruit falls, a brilliant flash of light fills "
+                "the area, dissipating as it materializes into a deep blue stone."
+            )
+        self.assertEqual(h.metric_values["kills"], 2)
+        self.assertEqual(h.state_values["zombie_stone_drops"]["rotting recruit"]["deep blue stone"], 2)
 
     def test_nonfatal_critical_prose_does_not_count_as_death(self):
         h = ModeHarness("macro")
